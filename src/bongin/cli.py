@@ -9,11 +9,12 @@ from . import __version__
 from .desk import Desk, DeskError
 from .report import markdown
 from .stats import PlanError
+from .table import Table
 
 
 def _plan(text: str) -> dict:
     try:
-        return json.loads(sys.stdin.read() if text == "-" else Path(text).read_text(encoding="utf-8"))
+        return json.loads(sys.stdin.read() if text == "-" else Path(text).read_text(encoding="utf-8-sig"))
     except (OSError, ValueError) as e:
         raise PlanError(f"The plan could not be read: {e}") from e
 
@@ -61,7 +62,7 @@ def main(argv=None) -> int:
     sys.stdout.reconfigure(errors="replace") if hasattr(sys.stdout, "reconfigure") else None
     try:
         return run(a)
-    except (DeskError, PlanError) as e:
+    except (DeskError, PlanError, OSError) as e:
         print(f"Error: {e}", file=sys.stderr)
         return 1
 
@@ -70,6 +71,8 @@ def run(a) -> int:
     if a.cmd == "simulate":
         from .sim import simulate
 
+        if a.sims < 1 or a.n < 20 or a.n % 2:
+            raise DeskError("simulate needs at least 1 study and an even number of people, 20 or more.")
         r = simulate(a.sims, a.n, a.effect)
         print(f"{r['sims']} simulated studies, {r['n']} people each, true effect {r['effect']:g} SD, {r['analyses']} analyses tried per study")
         print(f"Best analysis on all the data reaches p <= 0.05:        {r['no_seal']:.1%}")
@@ -83,6 +86,9 @@ def run(a) -> int:
         print(f"Sealed rows: {m['vault']}")
         print(f"Log head:    {d.log()[-1]['hash']}")
         print("Keep the original file and the sealed folder where the agent cannot read them.")
+        for c, cell in Table.parse(Path(a.data).read_text(encoding="utf-8")).stray_text().items():
+            print(f"Note: column {c!r} is mostly numbers but also holds {cell!r}. A test that needs numbers will refuse it, also after opening. "
+                  "If you plan to test it, clean the file and seal it again in a new desk before anyone explores.")
         return 0
     d = Desk(a.desk)
     if a.cmd == "try":
@@ -111,7 +117,11 @@ def run(a) -> int:
     elif a.cmd == "report":
         text = markdown(d)
         if a.output:
-            Path(a.output).write_text(text, encoding="utf-8")
+            try:
+                with open(a.output, "x", encoding="utf-8") as f:
+                    f.write(text)
+            except FileExistsError as e:
+                raise DeskError(f"{a.output} already exists and was not changed. Choose another name.") from e
             print(f"Wrote {a.output}")
         else:
             print(text)

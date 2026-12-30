@@ -32,6 +32,7 @@ ESTIMATE = {
 FIELDS = {"question", "test", "outcome", "group", "levels", "unit", "predictor", "covariates", "where", "alternative", "log_outcome"}
 OPS = {"==", "!=", "<", "<=", ">", ">=", "in"}
 MIN_PER_GROUP = 3
+MIN_RANKED = 10
 
 
 class PlanError(ValueError):
@@ -49,7 +50,7 @@ def normalize(plan: dict, table: Table, unit: str | None) -> dict:
     if not isinstance(q, str) or len(q.strip()) < 10:
         raise PlanError("Write the question this test answers in one sentence (at least 10 characters).")
     test = plan.get("test")
-    if test not in NEEDS:
+    if not isinstance(test, str) or test not in NEEDS:
         raise PlanError(f"test must be one of: {', '.join(NEEDS)}.")
     out = {"question": " ".join(q.split()), "test": test}
     given = dict(plan)
@@ -94,11 +95,16 @@ def normalize(plan: dict, table: Table, unit: str | None) -> dict:
     if alt not in ("two-sided", "greater", "less"):
         raise PlanError("alternative must be two-sided, greater or less.")
     out["alternative"] = alt
+    if given.get("log_outcome") not in (None, True, False):
+        raise PlanError("log_outcome must be true or false.")
     if given.get("log_outcome"):
         if test in ("fisher", "mannwhitney", "spearman"):
             raise PlanError(f"log_outcome changes nothing for the {test} test. Leave it out.")
         out["log_outcome"] = True
-    out["where"] = [_filter(table, w) for w in (given.get("where") or [])]
+    where = given.get("where") or []
+    if not isinstance(where, list):
+        raise PlanError("where must be a list of filters.")
+    out["where"] = [_filter(table, w) for w in where]
     return out
 
 
@@ -111,7 +117,7 @@ def _filter(table: Table, w) -> dict:
     if not isinstance(w, dict) or set(w) != {"column", "op", "value"}:
         raise PlanError('Each filter looks like {"column": "age", "op": ">=", "value": 65}.')
     _column(table, w["column"])
-    if w["op"] not in OPS:
+    if not isinstance(w["op"], str) or w["op"] not in OPS:
         raise PlanError(f"op must be one of: {', '.join(sorted(OPS))}.")
     v = w["value"]
     if w["op"] == "in":
@@ -149,12 +155,20 @@ def _keep(cell: str, op: str, value) -> bool:
     return {"<": x < value, "<=": x <= value, ">": x > value, ">=": x >= value}[op]
 
 
-def run(plan: dict, table: Table, unit: str | None = None) -> dict:
-    """Run a normalized plan. Raises PlanError when these rows cannot support it."""
+def run(plan: dict, table: Table, unit: str | None = None, categories: list[str] | None = None) -> dict:
+    """Run a normalized plan. Raises PlanError when these rows cannot support it.
+
+    ``categories`` names the covariates to treat as categories. Without it the rows decide.
+    """
     t = table
     for w in plan["where"]:
+        if w["op"] in ("<", "<=", ">", ">="):
+            _outcome({"outcome": w["column"]}, t.col(w["column"]))  # "1,200" must not drop out unseen
         t = t.take([_keep(c, w["op"], w["value"]) for c in t.col(w["column"])])
-    res = {"welch": _two, "mannwhitney": _two, "fisher": _two, "paired": _paired, "spearman": _spearman, "ols": _ols}[plan["test"]](plan, t, unit)
+    if plan["test"] == "ols":
+        res = _ols(plan, t, unit, categories)
+    else:
+        res = {"welch": _two, "mannwhitney": _two, "fisher": _two, "paired": _paired, "spearman": _spearman}[plan["test"]](plan, t, unit)
     if not math.isfinite(res["p"]) or not math.isfinite(res["estimate"]):
         raise PlanError("The values do not vary enough for this test.")
     res["estimate_is"] = ESTIMATE[plan["test"]]
@@ -189,6 +203,12 @@ def _ci(est: float, se: float, df: float) -> list[float]:
     return [float(est - h), float(est + h)]
 
 
+def _varies(se: float, *values) -> None:
+    """Refuse a standard error that is only rounding: equal decimals do not give exactly zero."""
+    if se <= 1e-12 * max(np.abs(v).max() for v in values):
+        raise PlanError("The values do not vary enough for this test.")
+
+
 def _t_p(t: float, df: float, alternative: str) -> float:
     if alternative == "greater":
         return float(st.t.sf(t, df))
@@ -207,9 +227,8 @@ def _two(plan: dict, t: Table, unit: str | None) -> dict:
     n = {"n": [len(a), len(b)]}
     if plan["test"] == "welch":
         va, vb = a.var(ddof=1) / len(a), b.var(ddof=1) / len(b)
-        if va + vb == 0:
-            raise PlanError("The values do not vary enough for this test.")
         est, se = a.mean() - b.mean(), math.sqrt(va + vb)
+        _varies(se, a, b)
         df = (va + vb) ** 2 / (va**2 / (len(a) - 1) + vb**2 / (len(b) - 1))
         return n | {"estimate": est, "ci95": _ci(est, se, df), "p": _t_p(est / se, df, plan["alternative"])}
     if plan["test"] == "mannwhitney":
@@ -233,19 +252,24 @@ def _wilson(x: int, n: int) -> tuple[float, float]:
     return m - h, m + h
 
 
-def _paired(plan: dict, t: Table, _unit) -> dict:
+def _paired(plan: dict, t: Table, unit: str | None) -> dict:
     y = _outcome(plan, t.col(plan["outcome"]))
     cells: dict[str, dict[str, list[float]]] = {}
     for v, g, u in zip(y, t.col(plan["group"]), t.col(plan["unit"]), strict=True):
         if v is not None and g in plan["levels"] and not is_missing(u):
             cells.setdefault(u, {}).setdefault(g, []).append(v)
     a, b = plan["levels"]
-    d = np.array([np.mean(c[a]) - np.mean(c[b]) for _, c in sorted(cells.items()) if a in c and b in c])
+    pairs = [(np.mean(c[a]), np.mean(c[b])) for _, c in sorted(cells.items()) if a in c and b in c]
+    if unit and unit != plan["unit"]:
+        links = {(u, p) for v, g, u, p in zip(y, t.col(plan["group"]), t.col(unit), t.col(plan["unit"]), strict=True)
+                 if v is not None and g in plan["levels"] and a in cells.get(p, {}) and b in cells.get(p, {})}
+        if len({u for u, _ in links}) < len(links):
+            raise PlanError(f"Some {unit} values are in more than one pair, so the pairs are not independent. Pair by {unit} instead.")
+    d = np.array([x - z for x, z in pairs])
     if len(d) < MIN_PER_GROUP:
         raise PlanError(f"The paired test needs at least {MIN_PER_GROUP} units with both levels. Here there are {len(d)}.")
     se = d.std(ddof=1) / math.sqrt(len(d))
-    if se == 0:
-        raise PlanError("The values do not vary enough for this test.")
+    _varies(se, np.array(pairs))
     est, df = d.mean(), len(d) - 1
     return {"n": len(d), "estimate": est, "ci95": _ci(est, se, df), "p": _t_p(est / se, df, plan["alternative"])}
 
@@ -256,30 +280,38 @@ def _spearman(plan: dict, t: Table, unit: str | None) -> dict:
     _one_row_per_unit(t, used, unit, "spearman")
     xs = [a for a, k in zip(x, used, strict=True) if k]
     ys = [a for a, k in zip(y, used, strict=True) if k]
-    if len(xs) < 5:
-        raise PlanError(f"The spearman test needs at least 5 complete rows. Here there are {len(xs)}.")
+    if len(xs) < MIN_RANKED:  # below this the usual p value is too small
+        raise PlanError(f"The spearman test needs at least {MIN_RANKED} complete rows. Here there are {len(xs)}.")
     if len(set(xs)) < 2 or len(set(ys)) < 2:
         raise PlanError("The values do not vary enough for this test.")
     r = st.spearmanr(xs, ys, alternative=plan["alternative"])
     return {"n": len(xs), "estimate": r.statistic, "ci95": None, "p": r.pvalue}
 
 
-def _ols(plan: dict, t: Table, unit: str | None) -> dict:
+def _ols(plan: dict, t: Table, unit: str | None, categories: list[str] | None = None) -> dict:
     """Least squares with errors that allow unequal variance (HC3), or repeated rows per unit (CR1)."""
     y = _outcome(plan, t.col(plan["outcome"]))
     cols = [plan["predictor"], *plan["covariates"]]
     raw = {c: t.col(c) for c in cols}
     ids = t.col(unit) if unit else [str(i) for i in range(len(t))]
     keep = [i for i in range(len(t)) if y[i] is not None and not is_missing(ids[i]) and all(not is_missing(raw[c][i]) for c in cols)]
-    xs = [np.ones(len(keep))]
+    xs, text = [np.ones(len(keep))], []
     for c in cols:
         cells = [raw[c][i] for i in keep]
         nums = [number(v) for v in cells]
-        if all(v is not None for v in nums):
-            xs.append(np.array(nums, float))
+        plain = None not in nums
+        if categories is not None and c != plan["predictor"]:
+            if c not in categories and not plain:
+                raise PlanError(f"The covariate {c!r} was numeric in the open rows, but here it holds {cells[nums.index(None)]!r}.")
+            plain = c not in categories
+        if plain:
+            v = np.array(nums, float)
+            # Centering changes no slope and keeps large values such as 20261230 accurate.
+            xs.append(v - v.mean() if len(v) else v)
         elif c == plan["predictor"]:
             raise PlanError(f"The predictor {c!r} must be numeric. Code two groups as 0 and 1.")
         else:
+            text.append(c)
             xs += [np.array([v == lv for v in cells], float) for lv in sorted(set(cells))[1:]]
     X, Y = np.column_stack(xs), np.array([y[i] for i in keep], float)
     n, k = X.shape
@@ -306,9 +338,9 @@ def _ols(plan: dict, t: Table, unit: str | None) -> dict:
         w = X * (e / (1 - h))[:, None]
         V, df = bread @ (w.T @ w) @ bread, n - k
     se = math.sqrt(V[1, 1])
-    if se <= 1e-12 * max(1.0, abs(beta[1])):
-        raise PlanError("The values do not vary enough for this test.")
-    return {"n": n, "units": len(groups), "estimate": beta[1], "ci95": _ci(beta[1], se, df), "p": _t_p(beta[1] / se, df, plan["alternative"])}
+    _varies(se * np.abs(X[:, 1]).max(), Y)
+    return {"n": n, "units": len(groups), "estimate": beta[1], "ci95": _ci(beta[1], se, df), "p": _t_p(beta[1] / se, df, plan["alternative"]),
+            "categories": text}
 
 
 def holm(ps: list[float]) -> list[float]:

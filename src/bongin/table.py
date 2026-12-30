@@ -22,6 +22,8 @@ def number(v: str) -> float | None:
         x = float(v)
     except ValueError:
         return None
+    if "_" in v:  # Python reads 1_2 as 12, but in data it is a label
+        return None
     return x if math.isfinite(x) else None
 
 
@@ -33,7 +35,10 @@ class Table:
     @classmethod
     def parse(cls, text: str) -> Table:
         reader = csv.reader(io.StringIO(text.removeprefix("\ufeff"), newline=""))
-        lines = [r for r in reader if any(c.strip() for c in r)]
+        try:
+            lines = [r for r in reader if any(c.strip() for c in r)]
+        except csv.Error as e:
+            raise ValueError(f"The CSV cannot be read near line {reader.line_num}: {e}") from e
         if len(lines) < 2:
             raise ValueError("The file needs a header line and at least one row.")
         head = [c.strip() for c in lines[0]]
@@ -66,6 +71,16 @@ class Table:
 
     def take(self, keep) -> Table:
         return Table(self.columns, [r for r, k in zip(self.rows, keep, strict=True) if k])
+
+    def stray_text(self) -> dict[str, str]:
+        """Columns that are mostly numbers but not only, with one of the cells that is not."""
+        out = {}
+        for c in self.columns:
+            v = [x for x in self.col(c) if not is_missing(x)]
+            text = [x for x in v if number(x) is None]
+            if text and len(text) <= len(v) / 5:
+                out[c] = text[0]
+        return out
 
     def describe(self) -> list[dict]:
         out = []

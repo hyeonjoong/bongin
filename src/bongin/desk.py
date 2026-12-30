@@ -75,8 +75,11 @@ class Desk:
         target = vault / "sealed.csv"
         if target.exists():
             raise DeskError(f"{target} already exists. Choose another vault folder.")
-        path.mkdir(parents=True, exist_ok=True)
-        vault.mkdir(parents=True, exist_ok=True, mode=0o700)
+        try:
+            vault.mkdir(parents=True, exist_ok=True, mode=0o700)
+            path.mkdir(parents=True, exist_ok=True)
+        except OSError as e:
+            raise DeskError(f"The folder {e.filename} cannot be made: {e.strerror}. Choose another one.") from e
         with os.fdopen(os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w", encoding="utf-8", newline="") as f:
             f.write(sealed.text())
         (path / "explore.csv").write_text(explore.text(), encoding="utf-8", newline="")
@@ -218,7 +221,7 @@ class Desk:
             t, results = self._sealed(), []
             for p in plans:
                 try:
-                    r = run(p["plan"], t, meta["unit"])
+                    r = run(p["plan"], t, meta["unit"], p["explore"].get("categories"))
                 except PlanError as e:
                     r = {"p": 1.0, "estimate": None, "not_testable": str(e)}
                 results.append({"id": p["id"], **r})

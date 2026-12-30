@@ -10,8 +10,8 @@ def table(**cols):
     return Table(list(cols), [list(map(str, r)) for r in zip(*cols.values(), strict=True)])
 
 
-def go(t, unit=None, **plan):
-    return run(normalize({"question": "Is there a difference?", **plan}, t, unit), t, unit)
+def go(t, desk_unit=None, **plan):
+    return run(normalize({"question": "Is there a difference?", **plan}, t, desk_unit), t, desk_unit)
 
 
 @pytest.fixture
@@ -143,3 +143,73 @@ def test_unrunnable_plans(data, plan, words):
 def test_holm():
     assert holm([0.01, 0.04, 0.03]) == pytest.approx([0.03, 0.06, 0.06])
     assert holm([0.9, 0.8]) == [1.0, 1.0]
+
+
+def test_equal_decimals_are_not_a_finding():
+    """0.1 added three times is not exactly 0.3, which once turned constant values into p = 1e-82."""
+    with pytest.raises(PlanError, match="do not vary"):
+        go(table(g=["a"] * 6 + ["b"] * 7, y=[0.1] * 6 + [0.3] * 7), test="welch", outcome="y", **TWO)
+    t = table(g=["a", "b"] * 10, u=[i // 2 for i in range(20)], y=[round(i // 2 * 0.1 + 0.2 * (i % 2), 1) for i in range(20)])
+    with pytest.raises(PlanError, match="do not vary"):
+        go(t, test="paired", outcome="y", unit="u", **TWO)
+
+
+def test_tiny_units_are_fine(data):
+    small = table(x=[float(v) * 1e4 for v in data.col("x")], y=[float(v) * 1e-12 for v in data.col("y")])
+    assert go(small, test="ols", outcome="y", predictor="x")["p"] == pytest.approx(go(data, test="ols", outcome="y", predictor="x")["p"])
+
+
+def test_pairs_inside_one_person_are_refused():
+    r = np.random.default_rng(1)
+    rows = [(p, f"{p}-{k}", g) for p in range(4) for k in range(10) for g in "ab"]
+    t = table(id=[x[0] for x in rows], night=[x[1] for x in rows], g=[x[2] for x in rows], y=r.normal(size=80))
+    with pytest.raises(PlanError, match="more than one pair"):
+        go(t, "id", test="paired", outcome="y", unit="night", **TWO)
+    assert go(t, "id", test="paired", outcome="y", **TWO)["n"] == 4
+    assert go(t, test="paired", outcome="y", unit="night", **TWO)["n"] == 40
+
+
+def test_spearman_needs_enough_rows():
+    # Five rows with rho 0.9: the usual p is 0.037, the exact one 10/120 = 0.083
+    with pytest.raises(PlanError, match="at least 10"):
+        go(table(x=[1, 2, 3, 4, 5], y=[1, 2, 3, 5, 4]), test="spearman", outcome="y", predictor="x")
+
+
+def test_large_numbers_such_as_dates():
+    r = np.random.default_rng(1)
+    day = r.integers(1, 30, 100)
+    y = day * 0.5 + r.normal(size=100)
+    a, b = (go(table(x=x, y=y), test="ols", outcome="y", predictor="x") for x in (day, day + 20261200))
+    assert (a["estimate"], a["p"]) == pytest.approx((b["estimate"], b["p"]))
+
+
+def test_labels_with_underscores_are_not_numbers():
+    t = table(g=["a", "b"] * 8, y=range(16), site=["1_2", "1_2", "12", "12"] * 4)
+    assert go(t, test="welch", outcome="y", where=[{"column": "site", "op": "==", "value": "12"}], **TWO)["n"] == [4, 4]
+
+
+def test_filter_refuses_numbers_it_cannot_read():
+    t = table(g=["a", "b"] * 8, y=range(16), pay=["1,200", "900"] * 8)
+    with pytest.raises(PlanError, match="'1,200', which is not a number"):
+        go(t, test="welch", outcome="y", where=[{"column": "pay", "op": ">", "value": 500}], **TWO)
+
+
+def test_covariate_keeps_its_kind_on_other_rows(data):
+    plan = normalize({"question": "Is there a difference?", "test": "ols", "outcome": "y", "predictor": "x", "covariates": ["k"]},
+                     Table([*data.columns, "k"], [[*r, str(i % 4)] for i, r in enumerate(data.rows)]), None)
+    numbers, mixed = (Table([*data.columns, "k"], [[*r, "?" if m and i < 8 else str(i % 4)] for i, r in enumerate(data.rows)]) for m in (0, 1))
+    assert run(plan, numbers)["categories"] == [] and run(plan, mixed)["categories"] == ["k"]
+    with pytest.raises(PlanError, match="was numeric in the open rows"):
+        run(plan, mixed, None, [])
+    X = np.column_stack([np.ones(60), np.array(data.col("x"), float), *([i % 4 == j for i in range(60)] for j in (1, 2, 3))]).astype(float)
+    want = np.linalg.lstsq(X, np.array(data.col("y"), float), rcond=None)[0][1]
+    assert run(plan, numbers, None, ["k"])["estimate"] == pytest.approx(want)
+
+
+@pytest.mark.parametrize("change, words", [
+    ({"test": ["welch"]}, "test must be"), ({"where": 5}, "list of filters"), ({"log_outcome": "false"}, "true or false"),
+    ({"where": [{"column": "x", "op": ["<"], "value": 1}]}, "op must be"),
+])
+def test_wrong_types_are_explained(data, change, words):
+    with pytest.raises(PlanError, match=words):
+        go(data, **({"test": "welch", "outcome": "y", **TWO} | change))

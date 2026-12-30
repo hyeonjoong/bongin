@@ -164,3 +164,46 @@ def test_seal_keeps_false_findings_near_five_percent():
     r = simulate(sims=120, n=120, seed=2)
     assert r["no_seal"] > 0.4
     assert r["with_seal"] < 0.125  # about 3.8 standard errors above 5%
+
+
+def test_open_uses_the_model_that_was_registered(tmp_path):
+    """A covariate that looked numeric in the open rows must not turn into categories on the sealed ones."""
+    r = np.random.default_rng(2)
+    f = tmp_path / "d.csv"
+    f.write_text("id,x,y,k\n" + "".join(f"p{i},{r.normal():.3f},{r.normal():.3f},{'?' if i < 2 else i % 4}\n" for i in range(120)), encoding="utf-8")
+    seed = next(s for s in range(60) if set(Desk.seal(f, tmp_path / f"k{s}", seed=s)._sealed().col("k")) > {"?"} and "?" not in Desk(tmp_path / f"k{s}").explore().col("k"))
+    d = Desk(tmp_path / f"k{seed}")
+    d.register({"question": "Does x go with y here?", "test": "ols", "outcome": "y", "predictor": "x", "covariates": ["k"]})
+    assert "was numeric in the open rows" in d.open()["results"][0]["not_testable"]
+
+
+def test_report_never_overwrites(desk, tmp_path, capsys):
+    f = tmp_path / "mine.md"
+    f.write_text("mine", encoding="utf-8")
+    assert main(["report", "--desk", str(desk.path), "-o", str(f)]) == 1
+    assert f.read_text(encoding="utf-8") == "mine" and "already exists" in capsys.readouterr().err
+
+
+def test_impossible_vault_is_explained_and_leaves_nothing(csv, tmp_path, capsys):
+    (tmp_path / "file").write_text("x", encoding="utf-8")
+    assert main(["seal", str(csv), "--desk", str(tmp_path / "k"), "--vault", str(tmp_path / "file" / "v")]) == 1
+    assert "cannot be made" in capsys.readouterr().err and not (tmp_path / "k").exists()
+
+
+def test_seal_points_out_stray_text(tmp_path, capsys):
+    f = tmp_path / "d.csv"
+    f.write_text("id,y\n" + "".join(f"p{i},{'n.d.' if i == 3 else i}\n" for i in range(40)), encoding="utf-8")
+    assert main(["seal", str(f), "--desk", str(tmp_path / "k")]) == 0
+    out = capsys.readouterr().out
+    assert "'y' is mostly numbers but also holds 'n.d.'" in out and "'id'" not in out
+
+
+def test_simulate_explains_odd_numbers(capsys):
+    assert main(["simulate", "--n", "101"]) == 1 and "even number" in capsys.readouterr().err
+
+
+def test_huge_cell_is_explained(tmp_path):
+    f = tmp_path / "x.csv"
+    f.write_text("a,b\n1," + "x" * 200000, encoding="utf-8")
+    with pytest.raises(DeskError, match="cannot be read near line 2"):
+        Desk.seal(f, tmp_path / "k")

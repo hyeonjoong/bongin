@@ -10,7 +10,7 @@ bongin (Korean for a seal on an envelope) splits a study in two. The agent works
 
 ## What the seal buys, and what it costs
 
-`bongin simulate` tries 60 ordinary-looking analyses per study (4 outcomes, 3 tests, 5 subgroups) and keeps the best one. 400 simulated studies of 200 people each:
+`bongin simulate --sims 400` tries 60 ordinary-looking analyses per study (4 outcomes, 3 tests, 5 subgroups) and keeps the best one. 400 simulated studies of 200 people each (`--effect` sets the true effect):
 
 | True effect on one outcome | Best of 60 on all the data | Best of 60, then the sealed half |
 |---|---|---|
@@ -30,7 +30,7 @@ pip install "bongin[mcp] @ git+https://github.com/hyeonjoong/bongin"
 bongin seal study.csv --unit participant --strata arm --vault /somewhere/the/agent/cannot/read
 ```
 
-`--unit` keeps all rows of a person on the same side. `--strata` balances the arms. Now move `study.csv` out of the agent's reach too.
+The vault is a folder of your choice that the agent cannot read. `--unit` keeps all rows of a person on the same side. `--strata` balances the arms. If a column of numbers also holds text such as "n.d.", `seal` says so: clean the file and seal again before anyone explores. Now move `study.csv` out of the agent's reach too.
 
 Give the desk to an agent over MCP. For Claude Code:
 
@@ -69,12 +69,12 @@ The report lists how many tests were tried, every plan with its open-row and sea
 | `mannwhitney` | outcome, group, levels | probability that the first level is higher |
 | `fisher` | outcome coded 0 and 1, group, levels | difference in proportions |
 | `paired` | outcome, group, levels, unit | mean within-unit difference |
-| `spearman` | outcome, predictor | rank correlation |
+| `spearman` | outcome, predictor, 10 rows or more | rank correlation |
 | `ols` | outcome, predictor, optional covariates | slope, with errors robust to unequal variance |
 
 Optional: `where`, `alternative` (two-sided, greater, less), `log_outcome`. A plan is data and never code, so the desk can run it on sealed rows without showing them to anyone.
 
-If the desk knows the unit and a person has several rows, `welch`, `mannwhitney`, `fisher` and `spearman` refuse to run instead of counting one person many times. `ols` switches to errors clustered by person.
+If the desk knows the unit and a person has several rows, `welch`, `mannwhitney`, `fisher` and `spearman` refuse to run instead of counting one person many times. `paired` refuses pairs inside a person, such as nights. `ols` switches to errors clustered by person.
 
 ## Rules the desk keeps
 
