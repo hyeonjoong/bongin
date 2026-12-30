@@ -1,0 +1,7 @@
+{
+  "question": "Do people in the sound arm sleep longer?",
+  "test": "welch",
+  "outcome": "sleep_min",
+  "group": "arm",
+  "levels": ["sound", "control"]
+}
